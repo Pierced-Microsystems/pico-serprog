@@ -53,19 +53,26 @@ static inline void cs_deselect(uint cs_pin) {
     asm volatile("nop \n nop \n nop"); // FIXME
 }
 
-uint32_t getu24() {
-    uint32_t c1 = getchar();
-    uint32_t c2 = getchar();
-    uint32_t c3 = getchar();
-    return c1 | (c2<<8) | (c3<<16);
+static bool getu24(uint32_t *value) {
+    int c1 = getchar();
+    int c2 = getchar();
+    int c3 = getchar();
+    if (c1 == EOF || c2 == EOF || c3 == EOF)
+        return false;
+    *value = (uint32_t)c1 | ((uint32_t)c2 << 8) | ((uint32_t)c3 << 16);
+    return true;
 }
 
-uint32_t getu32() {
-    uint32_t c1 = getchar();
-    uint32_t c2 = getchar();
-    uint32_t c3 = getchar();
-    uint32_t c4 = getchar();
-    return c1 | (c2<<8) | (c3<<16) | (c4<<24);
+static bool getu32(uint32_t *value) {
+    int c1 = getchar();
+    int c2 = getchar();
+    int c3 = getchar();
+    int c4 = getchar();
+    if (c1 == EOF || c2 == EOF || c3 == EOF || c4 == EOF)
+        return false;
+    *value = (uint32_t)c1 | ((uint32_t)c2 << 8) |
+             ((uint32_t)c3 << 16) | ((uint32_t)c4 << 24);
+    return true;
 }
 
 void putu32(uint32_t d) {
@@ -104,8 +111,8 @@ void process(const pio_spi_inst_t *spi, int command) {
             break;
         case S_CMD_Q_SERBUF:
             putchar(S_ACK);
-            putchar(0xFF);
-            putchar(0xFF);
+            putchar(sizeof(write_buffer) & 0xff);
+            putchar(sizeof(write_buffer) >> 8);
             break;
         case S_CMD_Q_BUSTYPE:
             putchar(S_ACK);
@@ -118,7 +125,7 @@ void process(const pio_spi_inst_t *spi, int command) {
         case S_CMD_S_BUSTYPE:
             {
                 int bustype = getchar();
-                if((bustype | S_SUPPORTED_BUS) == S_SUPPORTED_BUS) {
+                if(bustype == BUS_SPI) {
                     putchar(S_ACK);
                 } else {
                     putchar(S_NAK);
@@ -128,8 +135,18 @@ void process(const pio_spi_inst_t *spi, int command) {
         case S_CMD_O_SPIOP:
             {
 
-                uint32_t wlen = getu24();
-                uint32_t rlen = getu24();
+                uint32_t wlen, rlen;
+                if (!getu24(&wlen) || !getu24(&rlen)) {
+                    putchar(S_NAK);
+                    break;
+                }
+
+                if (wlen > sizeof(write_buffer)) {
+                    while (wlen-- && getchar() != EOF)
+                        ;
+                    putchar(S_NAK);
+                    break;
+                }
 
                 cs_select(PIN_CS);
                 fread(write_buffer, 1, wlen, stdin);
@@ -139,11 +156,12 @@ void process(const pio_spi_inst_t *spi, int command) {
                 uint32_t chunk;
                 char buf[128];
 
-                for(uint32_t i = 0; i < rlen; i += chunk) {
-                    chunk = MIN(rlen - i, sizeof(buf));
+                for (uint32_t i = 0; i < rlen;) {
+                    uint32_t chunk = MIN(rlen - i, sizeof(buf));
                     pio_spi_read8_blocking(spi, buf, chunk);
                     fwrite(buf, 1, chunk, stdout);
                     fflush(stdout);
+                    i += chunk;
                 }
 
                 cs_deselect(PIN_CS);
@@ -151,8 +169,8 @@ void process(const pio_spi_inst_t *spi, int command) {
             break;
         case S_CMD_S_SPI_FREQ:
             {
-                uint32_t freq = getu32();
-                if (freq >= 1) {
+                uint32_t freq;
+                if (getu32(&freq) && freq >= 1) {
                     putchar(S_ACK);
                     putu32(serprog_spi_init(freq));
                 } else {
@@ -162,8 +180,10 @@ void process(const pio_spi_inst_t *spi, int command) {
             break;
         case S_CMD_S_PIN_STATE:
             //TODO:
-            getchar();
-            putchar(S_ACK);
+            if (getchar() != EOF)
+                putchar(S_ACK);
+            else
+                putchar(S_NAK);
             break;
         default:
             putchar(S_NAK);
@@ -238,6 +258,8 @@ int main() {
     // Command handling
     while(1) {
         int command = getchar();
+        if (command == EOF)
+            break;
 
         gpio_put(PIN_LED, 1);
         process(&spi, command);
